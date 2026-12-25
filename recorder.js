@@ -2,14 +2,17 @@
  * NOT part of the TapTap package. Loaded before index.js so the
  * AudioContext hook is in place before the engine starts.
  *
- * v2 (2026-12-26, his phone report): the small top-right REC button
- * is gone - recording is started/stopped from the in-game phone
- * (phone.gd row, shown only when window.__burgerRecorder exists),
- * and while recording a large stop capsule sits lower-left, clear
- * of the joystick (bottom-left corner) and the interact button
- * (bottom-right). Output is always landscape 1280x720: the game
- * canvas is drawn cover-fit into an intermediate 1280x720 canvas
- * at 30fps and that canvas is captured.
+ * v3 UI (2026-12-26 05:10, his order): recording lives in the
+ * in-game phone as the LAST app （录屏）; NO floating button, capsule,
+ * dot or timer ever appears over the game, so footage shows zero
+ * recorder UI. Start auto-closes the phone; stop = reopen phone >
+ * 录屏 app > stop and save. Audio/save logic unchanged from v2.
+ * Output keeps the game canvas's OWN aspect at 720p height
+ * (v3.1, his 05:19 footage: cover-fit into 1280x720 cropped the
+ * left/right of his ~19.5:9 iPhone frame). Width =
+ * round-even(720 * srcW/srcH), capped 1600 (height then scales
+ * down to preserve aspect); 19.5:9 -> ~1560x720, 16:9 -> 1280x720.
+ * Whole frame drawn, no crop, no black bars.
  *
  * Audio root cause of v1 "music missing": OST/voice play through
  * HTMLAudioElements (window.__ba / window.__voice), which bypass
@@ -20,14 +23,27 @@
  * ducking still works), and mixes every tapped context stream
  * into the same recording track. All hook work is try/catch;
  * failure degrades to silent video, never broken game audio.
- * Recording still costs encode + one 720p draw per frame; 30fps
- * cap + Smooth default graphics only reduce it. */
+ * Recording at 60fps (his order 05:21): captureStream(60), draw
+ * every rAF, 12Mbps. Encode + 720p draw cost doubles vs 30fps;
+ * Smooth default graphics offsets it, his iPhone is the judge. */
 (function () {
 	'use strict';
 	if (window.__burgerRecorder) return;
 
-	var OUT_W = 1280;
 	var OUT_H = 720;
+	var OUT_W_MAX = 1600;
+	var outW = 1280; /* recomputed from source aspect at start() */
+	var outH = OUT_H;
+	function roundEven(v) { return Math.max(2, Math.round(v / 2) * 2); }
+	function computeOutSize(sw, sh) {
+		var w = roundEven(OUT_H * sw / sh);
+		var h = OUT_H;
+		if (w > OUT_W_MAX) {
+			w = OUT_W_MAX;
+			h = roundEven(OUT_W_MAX * sh / sw);
+		}
+		return { w: w, h: h };
+	}
 
 	/* ---------- audio taps ---------- */
 	var audioDests = []; // [{ctx, dest}] WebAudio destination taps
@@ -168,7 +184,7 @@
 	var recorder = null;
 	var chunks = [];
 	var startedAt = 0;
-	var timerId = 0;
+	var unusedTimerId = 0;
 	var pollId = 0;
 	var pendingFile = null;
 	var lastResult = null;
@@ -206,101 +222,40 @@
 	var lastDraw = 0;
 	function drawFrame(now) {
 		rafId = requestAnimationFrame(drawFrame);
-		if (now - lastDraw < 1000 / 30 - 2) return;
-		lastDraw = now;
 		drawOnce();
 	}
 	function drawOnce() {
 		var game = document.getElementById('canvas');
 		if (!game || !midCtx) return;
-		var sw = game.width;
-		var sh = game.height;
-		if (!sw || !sh) return;
-		/* Cover-fit: fill 1280x720, centre-crop the overflow, so
-		 * the file is landscape whatever the phone viewport is. */
-		var scale = Math.max(OUT_W / sw, OUT_H / sh);
-		var dw = sw * scale;
-		var dh = sh * scale;
+		if (!game.width || !game.height) return;
+		/* Whole frame, source aspect preserved: no crop, no bars.
+		 * outW/outH were sized from this aspect in start(), so the
+		 * stretch is at most the even-rounding (<1px). */
 		try {
-			midCtx.fillStyle = '#000';
-			midCtx.fillRect(0, 0, OUT_W, OUT_H);
-			midCtx.drawImage(game, (OUT_W - dw) / 2, (OUT_H - dh) / 2,
-				dw, dh);
+			midCtx.drawImage(game, 0, 0, outW, outH);
 		} catch (e) {}
-	}
-
-	/* ---------- large stop capsule (only while recording) ---------- */
-	var capsule = null;
-	function fmt(sec) {
-		sec = Math.max(0, Math.floor(sec));
-		var m = Math.floor(sec / 60);
-		var s = sec % 60;
-		return (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s;
-	}
-	function buildCapsule() {
-		if (capsule || !document.body) return;
-		var style = document.createElement('style');
-		style.textContent =
-			'@keyframes burger-rec-pulse{0%,100%{opacity:1}50%{opacity:.25}}' +
-			'#burger-rec-stop{position:fixed;z-index:9999;display:none;' +
-			'left:max(10px,env(safe-area-inset-left));' +
-			/* Above the joystick corner, clear of interact (right). */
-			'bottom:calc(max(10px,env(safe-area-inset-bottom)) + 150px);' +
-			'min-width:168px;min-height:60px;padding:12px 20px;' +
-			'background:rgba(20,8,10,.72);color:#fff;' +
-			'border:2px solid rgba(255,90,80,.85);border-radius:999px;' +
-			'font:700 19px/1.2 -apple-system,system-ui,sans-serif;' +
-			'touch-action:none;-webkit-tap-highlight-color:transparent}';
-		document.head.appendChild(style);
-		capsule = document.createElement('button');
-		capsule.id = 'burger-rec-stop';
-		capsule.type = 'button';
-		document.body.appendChild(capsule);
-		var lastTouch = 0;
-		capsule.addEventListener('touchstart', function (ev) {
-			ev.preventDefault();
-			ev.stopPropagation();
-			lastTouch = Date.now();
-			toggle();
-		}, { passive: false });
-		capsule.addEventListener('click', function (ev) {
-			if (Date.now() - lastTouch < 700) return;
-			ev.preventDefault();
-			ev.stopPropagation();
-			toggle();
-		});
-	}
-	function showCapsule(text) {
-		buildCapsule();
-		if (!capsule) return;
-		capsule.textContent = text;
-		capsule.style.display = 'block';
-	}
-	function hideCapsule() {
-		if (capsule) capsule.style.display = 'none';
-	}
-	function capsuleTick() {
-		if (recorder) {
-			showCapsule('● ' + fmt((Date.now() - startedAt) / 1000) +
-				(recHasAudio ? '' : ' 无声') + ' 停止保存');
-		}
 	}
 
 	/* ---------- start / stop / save ---------- */
 	function start() {
 		if (recorder || !supported()) return false;
 		pendingFile = null;
-		hideCapsule();
+		var game = document.getElementById('canvas');
+		var size = computeOutSize(
+			game && game.width ? game.width : 1280,
+			game && game.height ? game.height : 720);
+		outW = size.w;
+		outH = size.h;
 		if (!mid) {
 			mid = document.createElement('canvas');
-			mid.width = OUT_W;
-			mid.height = OUT_H;
 			midCtx = mid.getContext('2d');
 		}
+		mid.width = outW;
+		mid.height = outH;
 		drawOnce();
 		var stream;
 		try {
-			stream = mid.captureStream(30);
+			stream = mid.captureStream(60);
 		} catch (e) { return false; }
 		/* Music/voice elements + WebAudio taps into one track. */
 		var sources = 0;
@@ -324,7 +279,7 @@
 		try {
 			recorder = new MediaRecorder(stream, {
 				mimeType: mime,
-				videoBitsPerSecond: 8000000,
+				videoBitsPerSecond: 12000000,
 				audioBitsPerSecond: 128000
 			});
 		} catch (e) {
@@ -345,10 +300,8 @@
 			hookKnownElements();
 			mixContextStreams();
 		}, 500);
-		capsuleTick();
-		timerId = setInterval(capsuleTick, 500);
 		lastResult = { mime: mime, hasAudio: recHasAudio,
-			startedAt: startedAt, width: OUT_W, height: OUT_H };
+			startedAt: startedAt, width: outW, height: outH };
 		return true;
 	}
 
@@ -365,7 +318,6 @@
 	}
 
 	function finish() {
-		clearInterval(timerId);
 		clearInterval(pollId);
 		cancelAnimationFrame(rafId);
 		var mime = recorder ? recorder.mimeType : pickMime();
@@ -386,9 +338,8 @@
 		lastResult = {
 			mime: mime, hasAudio: recHasAudio,
 			blobSize: blob.size, duration: duration, fileName: name,
-			width: OUT_W, height: OUT_H, blob: blob
+			width: outW, height: outH, blob: blob
 		};
-		hideCapsule();
 		save(file, blob, name);
 	}
 
@@ -409,11 +360,11 @@
 			try { can = navigator.canShare({ files: [file] }); } catch (e) {}
 			if (can) {
 				navigator.share({ files: [file], title: name }).then(
-					function () { hideCapsule(); },
+					function () { /* saved; app page shows file name */ },
 					function (err) {
 						if (err && err.name === 'AbortError') {
 							pendingFile = { file: file, blob: blob, name: name };
-							showCapsule('保存视频');
+							/* retry from the 录屏 app page (pendingSave) */
 						} else {
 							download(blob, name);
 						}
@@ -428,8 +379,7 @@
 		if (pendingFile) {
 			var p = pendingFile;
 			pendingFile = null;
-			hideCapsule();
-			save(p.file, p.blob, p.name);
+				save(p.file, p.blob, p.name);
 			return true;
 		}
 		if (recorder) { stop(); return true; }
@@ -445,8 +395,10 @@
 				Math.floor((Date.now() - startedAt) / 1000) : 0,
 			hasAudio: recorder ? recHasAudio : audioReady(),
 			pendingSave: !!pendingFile,
-			width: OUT_W,
-			height: OUT_H
+			savedFileName: (!recorder && !pendingFile && lastResult &&
+				lastResult.fileName) ? lastResult.fileName : '',
+			width: outW,
+			height: outH
 		};
 	}
 
